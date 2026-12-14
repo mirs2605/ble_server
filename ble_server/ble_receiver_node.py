@@ -1,20 +1,14 @@
 #!/usr/bin/env python3
-"""BLEメッセージを受信し、型に応じたROS 2トピックへ配信する。
+"""BLEの即時指令をROSトピックへ、予約操作をROSサービスへ中継する。"""
 
-設計方針
---------
-* ノードはメッセージの解釈を一切知らない。変換・トピック名の決定は
-  :class:`~ble_server.converter.DispatcherConverter` に委ねる。
-* 新しいメッセージ型を追加するには ``converter.py`` にコンバーターを
-  追加して ``build_default_dispatcher`` に登録するだけでよく、
-  このノードは変更不要。
-"""
-
+from collections import OrderedDict
 import asyncio
+import time
 import sys
 import threading
 from typing import Dict, Optional
 
+from mirs_msgs.srv import ManageCleaningSchedule
 import rclpy
 from rclpy.node import Node
 from rclpy.publisher import Publisher
@@ -23,6 +17,7 @@ from ble_server.ble_interface import IBleGattServer
 from ble_server.bluez_server import RESPONSE_ACK, RESPONSE_NACK, BluezBleGattServer
 from ble_server.chunk_assembler import AssemblerOverflowError, ChunkAssembler
 from ble_server.converter import DispatcherConverter, build_default_dispatcher
+from ble_server.schedule_protocol import ScheduleProtocol, schedule_message
 
 
 class BleReceiverNode(Node):
@@ -54,6 +49,7 @@ class BleReceiverNode(Node):
         # 各メッセージ型の配信先トピック名。既定値はコンバーターの定数と合わせる。
         self.declare_parameter('cleaning_zone_topic', '/cleaning_zone')
         self.declare_parameter('initial_pose_topic', '/initialpose')
+        self.declare_parameter('enable_schedule_ble', False)
 
         default_frame_id = self.get_parameter('default_frame_id').get_parameter_value().string_value
         max_coord = self.get_parameter('max_coord_limit_m').get_parameter_value().double_value
@@ -66,7 +62,13 @@ class BleReceiverNode(Node):
             cleaning_zone_topic=cleaning_zone_topic,
             initial_pose_topic=initial_pose_topic,
         )
-        self._assembler = ChunkAssembler()
+        self._assemblers = OrderedDict()
+        self._schedule_protocol = None
+        if self.get_parameter('enable_schedule_ble').value and isinstance(ble_server, BluezBleGattServer):
+            ble_server.require_authenticated = True
+            self._schedule_protocol = ScheduleProtocol(
+                self.create_client(ManageCleaningSchedule, 'cleaning_schedule/manage'),
+                max_coord)
 
         # トピック名 → Publisher のキャッシュ。
         # ConvertResult が返すトピックが増えるたびに自動で追加する。
@@ -88,21 +90,40 @@ class BleReceiverNode(Node):
     # BLE受信コールバック
     # ------------------------------------------------------------------
 
-    def _on_ble_data_received(self, raw_bytes: bytes) -> None:
-        """WriteValueチャンクを再構成し、完成フレームの結果を応答値へ反映する。"""
+    def _on_ble_data_received(self, raw_bytes: bytes, peer: str = '') -> None:
+        """端末別にチャンクを再構成し、即時指令と予約操作を振り分ける。"""
+        if self._schedule_protocol and not peer:
+            return
+        now = time.monotonic()
+        entry = self._assemblers.get(peer)
+        assembler = entry[1] if entry and now - entry[0] < 10.0 else ChunkAssembler()
+        self._assemblers[peer] = (now, assembler)
+        self._assemblers.move_to_end(peer)
+        if len(self._assemblers) > 16:
+            self._assemblers.popitem(last=False)
         try:
-            frames = self._assembler.feed(raw_bytes)
-        except AssemblerOverflowError as e:
-            self.get_logger().error(f'受信バッファ溢れのため破棄します: {e}')
-            self._ble_server.set_response(RESPONSE_NACK)
+            frames = assembler.feed(raw_bytes)
+        except AssemblerOverflowError as exc:
+            self.get_logger().error(f'受信バッファ溢れのため破棄します: {exc}')
+            self._ble_server.set_response(RESPONSE_NACK, peer)
             return
         if not frames:
             return
         ok = True
         for frame in frames:
+            # リセット文字で中断済みフレームを無効にし、次の要求を独立させる。
+            if frame.endswith(b'!'):
+                continue
+            if self._schedule_protocol:
+                response = self._schedule_protocol.page(frame, peer)
+                if response is None and (message := schedule_message(frame)) is not None:
+                    response = self._schedule_protocol.submit(message, peer)
+                if response is not None:
+                    self._ble_server.set_response(response, peer)
+                    continue
             if not self._handle_frame(frame):
                 ok = False
-        self._ble_server.set_response(RESPONSE_ACK if ok else RESPONSE_NACK)
+            self._ble_server.set_response(RESPONSE_ACK if ok else RESPONSE_NACK, peer)
 
     def _handle_frame(self, frame: bytes) -> bool:
         """完成フレームをディスパッチ・配信し、成功時はTrueを返す。"""

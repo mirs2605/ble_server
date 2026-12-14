@@ -26,6 +26,8 @@ BLEで受け取ったJSONを清掃範囲と初期姿勢のROSメッセージへ�
 
 - @ref test/test_converter.py "test/test_converter.py"
 
+- @ref ble_server/schedule_protocol.py "ble_server/schedule_protocol.py"
+
 */
 
 /** @file ble_server/__init__.py
@@ -66,4 +68,8 @@ BLEで受け取ったJSONを清掃範囲と初期姿勢のROSメッセージへ�
 
 /** @file test/test_converter.py
  * @brief JSONペイロードの検証とROSメッセージへの変換契約を検証する。
+ */
+
+/** @file ble_server/schedule_protocol.py
+ * @brief BLEの予約操作をROSサービスへ変換し、応答を分割する。
  */

@@ -1,5 +1,6 @@
 """BlueZ D-Busを使ってBLE GATTサービスとLEアドバタイズを提供する。"""
 
+from collections import OrderedDict
 import asyncio
 import logging
 from typing import Optional, Any, Dict
@@ -66,12 +67,13 @@ class GattService1Interface(ServiceInterface):
 class GattCharacteristic1Interface(ServiceInterface):
     """ミッションデータを書き込むGATT Characteristicを提供する。"""
 
-    def __init__(self, char_uuid: str, service_path: str, callback: Optional[RawDataCallback] = None) -> None:
+    def __init__(self, char_uuid: str, service_path: str, callback: Optional[RawDataCallback] = None, *, authenticated=False) -> None:
         """UUID、所属サービス、書き込み通知先を設定する。"""
         super().__init__("org.bluez.GattCharacteristic1")
         self._uuid = char_uuid
         self._service_path = service_path
         self.callback = callback
+        self._flags = ["write", "encrypt-authenticated-write"] if authenticated else ["write"]
 
     @method()
     def WriteValue(self, value: "ay", options: "a{sv}") -> None:  # type: ignore[override]
@@ -80,7 +82,7 @@ class GattCharacteristic1Interface(ServiceInterface):
         logger.info(f"📨 WriteValue 受信: {len(raw)} bytes")
         if self.callback:
             try:
-                self.callback(raw)
+                self.callback(raw, options["device"].value if "device" in options else "")
             except Exception as e:
                 logger.error(f"コールバック実行中に例外が発生しました: {e}", exc_info=True)
 
@@ -97,27 +99,32 @@ class GattCharacteristic1Interface(ServiceInterface):
     @dbus_property(PropertyAccess.READ)
     def Flags(self) -> "as":  # type: ignore[override]
         """書き込み可能なCharacteristicであることを示す。"""
-        return ["write"]
+        return self._flags
 
 
 class GattResponseCharacteristic1Interface(ServiceInterface):
     """クライアントが処理結果を読むためのread専用Characteristic。"""
 
-    def __init__(self, char_uuid: str, service_path: str) -> None:
+    def __init__(self, char_uuid: str, service_path: str, *, authenticated=False) -> None:
         """応答CharacteristicのUUIDと所属サービスを設定する。"""
         super().__init__("org.bluez.GattCharacteristic1")
         self._uuid = char_uuid
         self._service_path = service_path
-        self._value = RESPONSE_NACK
+        self._values = OrderedDict()
+        self._flags = ["read", "encrypt-authenticated-read"] if authenticated else ["read"]
 
-    def set_value(self, value: bytes) -> None:
-        """クライアントへ返す応答Characteristicの値を更新する。"""
-        self._value = bytes(value)
+    def set_value(self, value: bytes, peer: str) -> None:
+        """指定された端末だけに読み取り結果を公開する。"""
+        self._values[peer] = value
+        self._values.move_to_end(peer)
+        if len(self._values) > 16:
+            self._values.popitem(last=False)
 
     @method()
     def ReadValue(self, options: "a{sv}") -> "ay":  # type: ignore[override]
         """現在設定されている処理結果をバイト列で返す。"""
-        return bytearray(self._value)
+        peer = options["device"].value if "device" in options else ""
+        return bytearray(self._values.get(peer, RESPONSE_NACK))
 
     @dbus_property(PropertyAccess.READ)
     def UUID(self) -> "s":  # type: ignore[override]
@@ -132,7 +139,7 @@ class GattResponseCharacteristic1Interface(ServiceInterface):
     @dbus_property(PropertyAccess.READ)
     def Flags(self) -> "as":  # type: ignore[override]
         """読み取り専用Characteristicであることを示す。"""
-        return ["read"]
+        return self._flags
 
 
 class LeAdvertisement1Interface(ServiceInterface):
@@ -181,6 +188,7 @@ class BluezBleGattServer(IBleGattServer):
         self._response_uuid = response_uuid
         self._device_name = device_name
 
+        self.require_authenticated = False
         self._callback: Optional[RawDataCallback] = None
         self._bus: Optional[MessageBus] = None
         self._adapter_path: Optional[str] = None
@@ -200,10 +208,10 @@ class BluezBleGattServer(IBleGattServer):
         if self._char_iface:
             self._char_iface.callback = callback
 
-    def set_response(self, value: bytes) -> None:
-        """応答Characteristicの値をACKまたはNACKへ更新する。"""
+    def set_response(self, value: bytes, peer: str = "") -> None:
+        """指定された端末のGATT応答値を更新する。"""
         if self._resp_iface:
-            self._resp_iface.set_value(value)
+            self._resp_iface.set_value(value, peer)
 
     async def _detect_adapter_path(self, bus: MessageBus) -> str:
         """BlueZ D-Bus階層から最初に見つかったhciアダプタのPathを返す。
@@ -233,6 +241,12 @@ class BluezBleGattServer(IBleGattServer):
             self._adapter_path = await self._detect_adapter_path(self._bus)
             logger.info(f"Bluetooth アダプタ検出: {self._adapter_path}")
 
+            self._char_iface = GattCharacteristic1Interface(
+                self._char_uuid, SERVICE_PATH, self._callback,
+                authenticated=self.require_authenticated)
+            self._resp_iface = GattResponseCharacteristic1Interface(
+                self._response_uuid, SERVICE_PATH, authenticated=self.require_authenticated)
+
             managed_objects = {
                 SERVICE_PATH: {
                     "org.bluez.GattService1": {
@@ -244,22 +258,20 @@ class BluezBleGattServer(IBleGattServer):
                     "org.bluez.GattCharacteristic1": {
                         "UUID": Variant("s", self._char_uuid),
                         "Service": Variant("o", SERVICE_PATH),
-                        "Flags": Variant("as", ["write"]),
+                        "Flags": Variant("as", self._char_iface.Flags),
                     }
                 },
                 RESP_PATH: {
                     "org.bluez.GattCharacteristic1": {
                         "UUID": Variant("s", self._response_uuid),
                         "Service": Variant("o", SERVICE_PATH),
-                        "Flags": Variant("as", ["read"]),
+                        "Flags": Variant("as", self._resp_iface.Flags),
                     }
                 },
             }
 
             om_iface = ObjectManagerInterface(managed_objects)
             svc_iface = GattService1Interface(self._service_uuid)
-            self._char_iface = GattCharacteristic1Interface(self._char_uuid, SERVICE_PATH, self._callback)
-            self._resp_iface = GattResponseCharacteristic1Interface(self._response_uuid, SERVICE_PATH)
             adv_iface = LeAdvertisement1Interface(self._service_uuid, self._device_name)
 
             self._bus.export(BASE_APP_PATH, om_iface)

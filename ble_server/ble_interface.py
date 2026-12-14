@@ -3,7 +3,7 @@
 from abc import ABC, abstractmethod
 from typing import Callable, Optional
 
-RawDataCallback = Callable[[bytes], None]
+RawDataCallback = Callable[[bytes, str], None]
 
 
 class IBleGattServer(ABC):
@@ -28,7 +28,7 @@ class IBleGattServer(ABC):
         """受信ペイロードを通知するコールバックを登録または解除する。
 
         Args:
-            callback: 生バイト列を受け取る関数。Noneを渡すと登録を解除する。
+            callback: 生バイト列と接続端末の識別子を受け取る関数。Noneを渡すと登録を解除する。
         """
         pass
 
@@ -38,11 +38,12 @@ class IBleGattServer(ABC):
         """GATTサービスとアドバタイズが稼働中ならTrueを返す。"""
         pass
 
-    def set_response(self, value: bytes) -> None:
+    def set_response(self, value: bytes, peer: str = "") -> None:
         """クライアントがreadする処理結果を設定する。
 
         Args:
-            value: 成功を示す ``b'ACK'`` または失敗を示す ``b'NACK'``。
+            value: 処理結果のバイト列。
+            peer: 応答対象のBlueZデバイスパス。
 
         応答Characteristicを持たない実装では何もしない。
         """

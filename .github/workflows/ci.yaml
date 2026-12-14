@@ -8,13 +8,28 @@ on:
 
 jobs:
   colcon-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: ros-tooling/setup-ros@v0.7
         with:
           required-ros-distributions: jazzy
-      - uses: ros-tooling/action-ros-ci@v0.4
+      - uses: actions/checkout@v4
         with:
-          package-name: ble_server
-          target-ros2-distro: jazzy
+          repository: mirs260x/mirs_msgs
+          path: ci_ws/src/mirs_msgs
+      - name: Build and test
+        shell: bash
+        run: |
+          set -e
+          source /opt/ros/jazzy/setup.bash
+          sudo apt-get update
+          sudo apt-get install -y ros-jazzy-geometry-msgs ros-jazzy-std-msgs ros-jazzy-rclpy
+          mkdir -p "$RUNNER_TEMP/ble_ci/src/ble_server"
+          cp -R ci_ws/src/mirs_msgs "$RUNNER_TEMP/ble_ci/src/mirs_msgs"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/ble_ci/src/ble_server"
+          cd "$RUNNER_TEMP/ble_ci"
+          colcon build --packages-up-to ble_server
+          source install/setup.bash
+          colcon test --packages-select ble_server --event-handlers console_direct+
+          colcon test-result --verbose

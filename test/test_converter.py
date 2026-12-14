@@ -229,3 +229,41 @@ def test_self_intersection_helpers():
     assert _has_self_intersection(bowtie)
     concave = [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (1.0, 1.0), (0.0, 2.0)]
     assert not _has_self_intersection(concave)
+
+
+def test_schedule_pages_and_revision():
+    import asyncio
+    from unittest.mock import Mock
+    from ble_server.schedule_protocol import ScheduleProtocol
+    from mirs_msgs.srv import ManageCleaningSchedule as Manage
+
+    async def check():
+        client = Mock()
+        protocol = ScheduleProtocol(client, 1000.)
+        message = _square_zone(type='schedule_upsert', request_id='a' * 16,
+                               id='abc', revision=5, expected_revision=2,
+                               deleted=False, enabled=True, time='09:30',
+                               weekdays=[1, 4], map_revision='b' * 64)
+        message['polygon'].append(message['polygon'][0])
+        assert protocol.submit(message, 'phone') == b'READ'
+        req = client.call_async.call_args.args[0]
+        assert req.schedule.id == 'abc'
+        assert (req.expected_revision, req.new_revision) == (2, 5)
+        response = Manage.Response(count=1, revision=5, exists=True, schedule=req.schedule)
+        callback = client.call_async.return_value.add_done_callback.call_args.args[0]
+        future = Mock()
+        future.result.return_value = response
+        callback(future)
+        await asyncio.sleep(0)
+        data = b''
+        while not data.endswith(b'\n'):
+            frame = f"@{message['request_id']}:{len(data):04x}".encode()
+            assert protocol.page(frame, 'other') == b'NACK'
+            page = protocol.page(frame, 'phone')
+            assert page.startswith(b'P') and int.from_bytes(page[1:3], 'big') == len(data)
+            data += page[3:]
+        result = json.loads(data)
+        assert result['item']['id'] == 'abc'
+        assert result['item']['polygon'] == message['polygon']
+
+    asyncio.run(check())

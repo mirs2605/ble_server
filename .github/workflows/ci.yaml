@@ -25,9 +25,10 @@ jobs:
           source /opt/ros/jazzy/setup.bash
           sudo apt-get update
           sudo apt-get install -y ros-jazzy-geometry-msgs ros-jazzy-std-msgs ros-jazzy-rclpy
-          mkdir -p ci_ws/src
-          ln -s "$GITHUB_WORKSPACE" ci_ws/src/ble_server
-          cd ci_ws
+          mkdir -p "$RUNNER_TEMP/ble_ci/src/ble_server"
+          cp -R ci_ws/src/mirs_msgs "$RUNNER_TEMP/ble_ci/src/mirs_msgs"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/ble_ci/src/ble_server"
+          cd "$RUNNER_TEMP/ble_ci"
           colcon build --packages-up-to ble_server
           source install/setup.bash
           colcon test --packages-select ble_server --event-handlers console_direct+
